@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
       ru: {
         nav: '9router',
         title: 'Подключение 9router',
-        intro: 'Интерактивная настройка шлюза 9router, автоматическая группировка моделей по усилиям и проверка новых моделей каждые 5 минут.',
+        intro: 'Интерактивная настройка шлюза 9router, группировка моделей по усилиям, отображение квот и проверка новых моделей каждые 5 минут.',
         setupBadge: 'Интерактивная установка',
         connectedBadge: 'Подключено',
         step1: '1. Параметры подключения',
@@ -22,25 +22,30 @@ window.__ModuleLoader__.load({
         apiKeyLabel: 'API-ключ',
         apiKeyPlaceholderSet: 'Ключ сохранён (оставьте пустым, чтобы не менять)',
         apiKeyPlaceholderUnset: 'Введите API-ключ для 9router',
-        keyStatusSet: 'Ключ задан в DSH Credentials',
-        keyStatusUnset: 'Ключ не задан',
-        autoSyncLabel: 'Автоматически проверять эндпоинт на новые модели',
+        dashPwLabel: 'Пароль панели 9router (для квот)',
+        dashPwPlaceholderSet: 'Пароль сохранён (оставьте пустым, чтобы не менять)',
+        dashPwPlaceholderUnset: 'Пароль от Dashboard 9router (опционально)',
+        keyStatusSet: 'Задан в Credentials',
+        keyStatusUnset: 'Не задан',
+        autoSyncLabel: 'Автоматически проверять эндпоинт на новые модели и квоты',
         intervalLabel: 'Интервал проверки (мин)',
         dropDeprecatedLabel: 'Скрывать выведенные из эксплуатации модели и дубликаты',
         saveAndSync: 'Подключить и синхронизировать',
         syncing: 'Синхронизация...',
         lastSync: 'Последняя проверка:',
         neverSynced: 'Ещё не выполнялась',
-        modelsTitle: 'Подключённые модели',
+        modelsTitle: 'Подключённые модели и квоты',
         noModels: 'Модели ещё не загружены. Укажите эндпоинт и нажмите «Подключить и синхронизировать».',
         noEffort: 'без усилий',
-        savedOk: 'Настройки применены, список моделей обновлён.',
+        savedOk: 'Настройки применены, список моделей и квоты обновлены.',
         errUrl: 'Укажите корректный Base URL (например, https://.../v1)',
+        quotaLabel: 'Квота',
+        todayLabel: 'сегодня',
       },
       en: {
         nav: '9router',
         title: '9router setup',
-        intro: 'Interactive 9router gateway configuration, effort grouping, human-readable names with provider tags, and 5-minute model polling.',
+        intro: 'Interactive 9router gateway setup, effort grouping, live model quotas, and 5-minute model polling.',
         setupBadge: 'Interactive setup',
         connectedBadge: 'Connected',
         step1: '1. Connection details',
@@ -53,20 +58,25 @@ window.__ModuleLoader__.load({
         apiKeyLabel: 'API key',
         apiKeyPlaceholderSet: 'Key is stored (leave blank to keep current)',
         apiKeyPlaceholderUnset: 'Enter 9router API key',
-        keyStatusSet: 'Stored in DSH Credentials',
+        dashPwLabel: '9router Dashboard password (for quotas)',
+        dashPwPlaceholderSet: 'Password is stored (leave blank to keep current)',
+        dashPwPlaceholderUnset: 'Dashboard password (optional)',
+        keyStatusSet: 'Stored in Credentials',
         keyStatusUnset: 'Not configured',
-        autoSyncLabel: 'Automatically poll endpoint for new models',
+        autoSyncLabel: 'Automatically poll endpoint for new models and quotas',
         intervalLabel: 'Check interval (minutes)',
         dropDeprecatedLabel: 'Filter deprecated models and duplicates',
         saveAndSync: 'Connect & sync now',
         syncing: 'Syncing...',
         lastSync: 'Last sync:',
         neverSynced: 'Not synced yet',
-        modelsTitle: 'Active models',
+        modelsTitle: 'Active models & quotas',
         noModels: 'No models loaded yet. Enter your endpoint and click "Connect & sync now".',
         noEffort: 'no reasoning',
         savedOk: 'Configuration saved and models synced.',
         errUrl: 'Please enter a valid Base URL (e.g. https://.../v1)',
+        quotaLabel: 'Quota',
+        todayLabel: 'today',
       },
     }
 
@@ -217,7 +227,7 @@ window.__ModuleLoader__.load({
         display: flex;
         flex-direction: column;
         gap: 6px;
-        max-height: 320px;
+        max-height: 340px;
         overflow-y: auto;
       }
       .dsh9r-model-row {
@@ -254,12 +264,59 @@ window.__ModuleLoader__.load({
         border: 0.5px solid var(--dsw-alias-settings-card-stroke);
         color: var(--dsw-alias-label-secondary);
       }
+      .dsh9r-q-good { color: var(--dsw-alias-state-success-primary, #1e8e3e); }
+      .dsh9r-q-warn { color: var(--dsw-alias-state-warn-label, #e37400); }
+      .dsh9r-q-low { color: var(--dsw-alias-state-error-primary, #d93025); }
     `
 
     function formatCtx(tokens) {
       if (!tokens) return ''
       if (tokens >= 1000000) return `${Math.round(tokens / 100000) / 10}M`
       return `${Math.round(tokens / 1024)}K`
+    }
+
+    function formatTokensShort(tokens) {
+      if (!tokens) return '0'
+      if (tokens >= 1000000) return `${(tokens / 1000000).toFixed(1)}M`
+      if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`
+      return String(tokens)
+    }
+
+    function parseQuotaCache(raw) {
+      if (!raw || typeof raw !== 'string') return null
+      try {
+        return JSON.parse(raw)
+      } catch (_) {
+        return null
+      }
+    }
+
+    function resolveModelQuota(modelId, quotaSnap) {
+      if (!quotaSnap || typeof quotaSnap !== 'object') return null
+      const slash = String(modelId || '').indexOf('/')
+      const prefix = slash > 0 ? modelId.slice(0, slash).toLowerCase() : ''
+      const shortId = slash > 0 ? modelId.slice(slash + 1) : modelId
+      const provData = quotaSnap.providers?.[prefix]
+      const modelQuota = provData?.models?.[modelId] || provData?.models?.[shortId]
+      const remainingPct = modelQuota?.remainingPct ?? provData?.remainingPct ?? null
+      const resetAt = modelQuota?.resetAt ?? provData?.resetAt ?? null
+      const usage = quotaSnap.byModel?.[modelId] || null
+      if (remainingPct === null && !usage) return null
+      return { remainingPct, resetAt, usage }
+    }
+
+    function quotaToneClass(pct) {
+      if (pct === null || pct === undefined) return ''
+      if (pct >= 50) return 'dsh9r-q-good'
+      if (pct >= 15) return 'dsh9r-q-warn'
+      return 'dsh9r-q-low'
+    }
+
+    function quotaToneColor(pct) {
+      if (pct === null || pct === undefined) return 'var(--dsw-alias-label-secondary)'
+      if (pct >= 50) return 'var(--dsw-alias-state-success-primary, #1e8e3e)'
+      if (pct >= 15) return 'var(--dsw-alias-state-warn-label, #e37400)'
+      return 'var(--dsw-alias-state-error-primary, #d93025)'
     }
 
     function NineRouterIcon() {
@@ -287,6 +344,88 @@ window.__ModuleLoader__.load({
         }
         const getCopy = () => (isRu() ? COPY.ru : COPY.en)
 
+        // Shared reactive quota state for model selector labels
+        let sharedState = { providerKey: 'vps', quotaSnap: null }
+        const listeners = new Set()
+        const notifyListeners = () => {
+          for (const fn of listeners) fn(sharedState)
+        }
+
+        async function refreshSharedQuotas() {
+          try {
+            const desc = await ctx.remote.settings.describe()
+            if (!desc?.ok) return
+            const nrNs = (desc.value?.namespaces || []).find(n => n.namespace === 'nine-router')
+            const nrVal = nrNs?.values || {}
+            sharedState = {
+              providerKey: nrVal.providerKey || 'vps',
+              quotaSnap: parseQuotaCache(nrVal.quotaCache),
+            }
+            notifyListeners()
+          } catch (_) {
+            // ignore
+          }
+        }
+
+        ctx.effect(() => {
+          void refreshSharedQuotas()
+          const d = ctx.remote.$on('settings/document-updated', () => { void refreshSharedQuotas() })
+          return () => d()
+        })
+
+        // Inline quota badge in chat model selector
+        function ModelQuotaLabel({ provider, model, placement }) {
+          const [state, setState] = useState(sharedState)
+          useEffect(() => {
+            const onUpdate = (next) => setState(next)
+            listeners.add(onUpdate)
+            return () => listeners.delete(onUpdate)
+          }, [])
+
+          const nameText = model?.name || model?.id || ''
+          if (!state.quotaSnap || provider?.id !== state.providerKey) {
+            return h('span', null, nameText)
+          }
+          const q = resolveModelQuota(model?.id, state.quotaSnap)
+          if (!q || (q.remainingPct === null && !q.usage)) {
+            return h('span', null, nameText)
+          }
+
+          const t = getCopy()
+          const tipParts = []
+          if (q.remainingPct !== null) tipParts.push(`${t.quotaLabel}: ${q.remainingPct}%`)
+          if (q.resetAt) tipParts.push(`Reset: ${new Date(q.resetAt).toLocaleString()}`)
+          if (q.usage) tipParts.push(`${t.todayLabel}: ${q.usage.requests} req, ${formatTokensShort(q.usage.tokens)} tok`)
+
+          const badgeText = q.remainingPct !== null
+            ? `${q.remainingPct}%`
+            : `${q.usage.requests} req`
+
+          return h('span', {
+            style: { display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 },
+            title: tipParts.join(' · '),
+          },
+          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, nameText),
+          h('span', {
+            style: {
+              fontSize: placement === 'trigger' ? 10 : 11,
+              lineHeight: '14px',
+              fontWeight: 600,
+              padding: '1px 5px',
+              borderRadius: 999,
+              border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
+              background: 'var(--dsw-alias-fill-secondary)',
+              color: quotaToneColor(q.remainingPct),
+              flexShrink: 0,
+            },
+          }, badgeText),
+          )
+        }
+
+        ctx.slots.inject('conversation.input.model.label', () => ctx.slots.register({
+          name: 'conversation.input.model.label',
+        }, ModelQuotaLabel))
+
         function NineRouterSection() {
           const t = getCopy()
           const [providerKey, setProviderKey] = useState('vps')
@@ -295,6 +434,9 @@ window.__ModuleLoader__.load({
           const [apiKeyEnv, setApiKeyEnv] = useState('VPS_API_KEY')
           const [apiKeyInput, setApiKeyInput] = useState('')
           const [keyConfigured, setKeyConfigured] = useState(false)
+          const [dashPwEnv, setDashPwEnv] = useState('NINEROUTER_DASHBOARD_PASSWORD')
+          const [dashPwInput, setDashPwInput] = useState('')
+          const [dashPwConfigured, setDashPwConfigured] = useState(false)
           const [autoSync, setAutoSync] = useState(true)
           const [intervalMin, setIntervalMin] = useState(5)
           const [dropDeprecated, setDropDeprecated] = useState(true)
@@ -302,6 +444,7 @@ window.__ModuleLoader__.load({
           const [lastSyncAt, setLastSyncAt] = useState('')
           const [lastSyncSummary, setLastSyncSummary] = useState('')
           const [lastSyncError, setLastSyncError] = useState('')
+          const [quotaSnap, setQuotaSnap] = useState(null)
           const [models, setModels] = useState([])
           const [revision, setRevision] = useState(undefined)
           const [busy, setBusy] = useState(false)
@@ -327,6 +470,8 @@ window.__ModuleLoader__.load({
               setBaseURL(nrVal.baseURL || llmProv.baseURL || '')
               const envName = nrVal.apiKeyEnv || llmProv.apiKeyEnv || 'VPS_API_KEY'
               setApiKeyEnv(envName)
+              const pwEnvName = nrVal.dashboardPasswordEnv || 'NINEROUTER_DASHBOARD_PASSWORD'
+              setDashPwEnv(pwEnvName)
               setAutoSync(nrVal.autoSync !== false)
               setIntervalMin(Number(nrVal.syncIntervalMinutes) || 5)
               setDropDeprecated(nrVal.dropDeprecated !== false)
@@ -334,13 +479,16 @@ window.__ModuleLoader__.load({
               setLastSyncAt(nrVal.lastSyncAt || '')
               setLastSyncSummary(nrVal.lastSyncSummary || '')
               setLastSyncError(nrVal.lastSyncError || '')
+              setQuotaSnap(parseQuotaCache(nrVal.quotaCache))
               setModels(Array.isArray(llmProv.models) ? llmProv.models : [])
 
               if (envName) {
                 const cred = await ctx.remote.credentials.describe(envName)
-                if (cred?.ok) {
-                  setKeyConfigured(Boolean(cred.value?.configured))
-                }
+                if (cred?.ok) setKeyConfigured(Boolean(cred.value?.configured))
+              }
+              if (pwEnvName) {
+                const pwCred = await ctx.remote.credentials.describe(pwEnvName)
+                if (pwCred?.ok) setDashPwConfigured(Boolean(pwCred.value?.configured))
               }
             } catch (_) {
               // ignore transient describe errors
@@ -380,12 +528,25 @@ window.__ModuleLoader__.load({
                 setKeyConfigured(true)
               }
 
+              const cleanPwEnv = dashPwEnv.trim() || 'NINEROUTER_DASHBOARD_PASSWORD'
+              if (dashPwInput.trim()) {
+                const pwRes = await ctx.remote.credentials.set(cleanPwEnv, dashPwInput.trim())
+                if (!pwRes?.ok) {
+                  setLocalErr(pwRes?.error?.message || 'Failed to save dashboard password')
+                  setBusy(false)
+                  return
+                }
+                setDashPwInput('')
+                setDashPwConfigured(true)
+              }
+
               const nextNonce = syncNonce + 1
               const ops = [
                 { op: 'set', path: ['providerKey'], value: providerKey.trim() || 'vps' },
                 { op: 'set', path: ['displayName'], value: displayName.trim() || '9router' },
                 { op: 'set', path: ['baseURL'], value: cleanUrl },
                 { op: 'set', path: ['apiKeyEnv'], value: cleanEnv },
+                { op: 'set', path: ['dashboardPasswordEnv'], value: cleanPwEnv },
                 { op: 'set', path: ['autoSync'], value: Boolean(autoSync) },
                 { op: 'set', path: ['syncIntervalMinutes'], value: Math.max(1, Number(intervalMin) || 5) },
                 { op: 'set', path: ['dropDeprecated'], value: Boolean(dropDeprecated) },
@@ -399,7 +560,7 @@ window.__ModuleLoader__.load({
               }
               setSyncNonce(nextNonce)
               setLocalMsg(t.savedOk)
-              setTimeout(() => { void loadState() }, 1800)
+              setTimeout(() => { void loadState() }, 2000)
             } catch (err) {
               setLocalErr(err?.message || String(err))
             } finally {
@@ -470,6 +631,20 @@ window.__ModuleLoader__.load({
                     onChange: ev => setApiKeyInput(ev.target.value),
                   }),
                 ),
+                h('div', { className: 'dsh9r-field dsh9r-full' },
+                  h('label', { className: 'dsh9r-label' },
+                    h('span', null, t.dashPwLabel),
+                    h('span', { className: dashPwConfigured ? 'dsh9r-status-ok' : 'dsh9r-status-meta' },
+                      dashPwConfigured ? t.keyStatusSet : t.keyStatusUnset),
+                  ),
+                  h('input', {
+                    className: 'dsh9r-input',
+                    type: 'password',
+                    value: dashPwInput,
+                    placeholder: dashPwConfigured ? t.dashPwPlaceholderSet : t.dashPwPlaceholderUnset,
+                    onChange: ev => setDashPwInput(ev.target.value),
+                  }),
+                ),
               ),
 
               h('h3', { className: 'dsh9r-card-title', style: { marginTop: 4 } }, t.step2),
@@ -528,12 +703,19 @@ window.__ModuleLoader__.load({
                     const efforts = m.reasoningEfforts && typeof m.reasoningEfforts === 'object'
                       ? Object.keys(m.reasoningEfforts).join(' · ')
                       : t.noEffort
+                    const q = resolveModelQuota(m.id, quotaSnap)
                     return h('div', { className: 'dsh9r-model-row', key: m.id },
                       h('div', null,
                         h('div', { className: 'dsh9r-model-name' }, m.name || m.id),
                         h('div', { className: 'dsh9r-model-id' }, m.id),
                       ),
                       h('div', { className: 'dsh9r-model-tags' },
+                        q && q.remainingPct !== null && h('span', {
+                          className: `dsh9r-tag ${quotaToneClass(q.remainingPct)}`,
+                          title: q.resetAt ? `Reset: ${new Date(q.resetAt).toLocaleString()}` : undefined,
+                        }, `${t.quotaLabel}: ${q.remainingPct}%`),
+                        q && q.usage && h('span', { className: 'dsh9r-tag' },
+                          `${q.usage.requests} req · ${formatTokensShort(q.usage.tokens)} tok`),
                         m.contextWindow && h('span', { className: 'dsh9r-tag' }, formatCtx(m.contextWindow)),
                         h('span', { className: 'dsh9r-tag' }, efforts),
                       ),

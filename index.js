@@ -21,6 +21,7 @@ export const Config = z.object({
   displayName: z.string().default('9router').volatile(),
   baseURL: z.string().default('').volatile(),
   apiKeyEnv: z.string().default('VPS_API_KEY').volatile(),
+  dashboardPasswordEnv: z.string().default('NINEROUTER_DASHBOARD_PASSWORD').volatile(),
   autoSync: z.boolean().default(true).volatile(),
   syncIntervalMinutes: z.number().default(5).volatile(),
   dropDeprecated: z.boolean().default(true).volatile(),
@@ -28,14 +29,109 @@ export const Config = z.object({
   lastSyncAt: z.string().default('').volatile(),
   lastSyncSummary: z.string().default('').volatile(),
   lastSyncError: z.string().default('').volatile(),
+  quotaCache: z.string().default('').volatile(),
 })
 
 function normalizeBaseUrl(url) {
   return String(url || '').trim().replace(/\/+$/u, '')
 }
 
+function rootUrlFromBase(baseURL) {
+  return normalizeBaseUrl(baseURL).replace(/\/v1(?:beta)?$/iu, '')
+}
+
 function formatTimeStamp() {
   return new Date().toISOString()
+}
+
+const PROVIDER_TO_PREFIX = {
+  antigravity: 'ag',
+  'antigravity-weekly': 'ag',
+  deepseek: 'ds',
+  cloudflare: 'cf',
+  'xiaomi-mimo': 'mmf',
+  opencode: 'oc',
+  'opencode-zen': 'oc',
+  'opencode-go': 'oc',
+  codex: 'cx',
+  claude: 'cc',
+  anthropic: 'cc',
+  kimi: 'kimi',
+  glm: 'glm',
+  minimax: 'minimax',
+  github: 'gh',
+  cursor: 'cu',
+}
+
+function clampPct(val) {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null
+  return Math.max(0, Math.min(100, Math.round(val)))
+}
+
+function extractQuotaFromUsagePayload(data) {
+  if (!data || typeof data !== 'object') return null
+
+  const directPct = data.remainingPercentage ?? data.remainingPercent ?? data.percentRemaining
+  if (typeof directPct === 'number') {
+    return {
+      remainingPct: clampPct(directPct),
+      resetAt: data.resetAt || data.resetTime || data.resetsAt || null,
+      models: {},
+    }
+  }
+
+  const usedPct = data.usedPercentage ?? data.percentage ?? data.usedPercent
+  if (typeof usedPct === 'number') {
+    return {
+      remainingPct: clampPct(100 - usedPct),
+      resetAt: data.resetAt || data.resetTime || data.resetsAt || null,
+      models: {},
+    }
+  }
+
+  if (typeof data.remaining === 'number' && typeof data.limit === 'number' && data.limit > 0) {
+    return {
+      remainingPct: clampPct((data.remaining / data.limit) * 100),
+      resetAt: data.resetAt || data.resetTime || null,
+      models: {},
+    }
+  }
+
+  const models = {}
+  const pctValues = []
+  let earliestReset = null
+
+  const collections = [data.quotas, data.models, data.buckets, data.windows]
+  for (const col of collections) {
+    if (!col) continue
+    const entries = Array.isArray(col)
+      ? col.map((item, idx) => [item?.model || item?.id || item?.name || String(idx), item])
+      : typeof col === 'object'
+        ? Object.entries(col)
+        : []
+    for (const [mKey, val] of entries) {
+      if (!val || typeof val !== 'object') continue
+      let pct = val.remainingPercentage ?? val.remainingPercent ?? val.percentRemaining
+      if (typeof pct !== 'number' && typeof val.usedPercentage === 'number') pct = 100 - val.usedPercentage
+      if (typeof pct !== 'number' && typeof val.percentage === 'number') pct = 100 - val.percentage
+      if (typeof pct !== 'number' && typeof val.remaining === 'number' && typeof val.limit === 'number' && val.limit > 0) {
+        pct = (val.remaining / val.limit) * 100
+      }
+      if (typeof pct === 'number' && Number.isFinite(pct)) {
+        const rounded = clampPct(pct)
+        pctValues.push(rounded)
+        const resetAt = val.resetAt || val.resetTime || val.resetsAt || null
+        if (resetAt && (!earliestReset || resetAt < earliestReset)) earliestReset = resetAt
+        models[mKey] = { remainingPct: rounded, resetAt }
+      }
+    }
+  }
+
+  if (pctValues.length > 0) {
+    const minPct = Math.min(...pctValues)
+    return { remainingPct: minPct, resetAt: earliestReset, models }
+  }
+  return null
 }
 
 export function apply(ctx, config) {
@@ -48,6 +144,7 @@ export function apply(ctx, config) {
   let lastIntervalMinutes = config.syncIntervalMinutes.get()
   let lastAutoSync = config.autoSync.get()
   let timer = null
+  let cachedDashboardCookie = ''
 
   function readCfg() {
     return {
@@ -55,6 +152,7 @@ export function apply(ctx, config) {
       displayName: (config.displayName.get() || '9router').trim(),
       baseURL: normalizeBaseUrl(config.baseURL.get()),
       apiKeyEnv: (config.apiKeyEnv.get() || 'VPS_API_KEY').trim(),
+      dashboardPasswordEnv: (config.dashboardPasswordEnv.get() || 'NINEROUTER_DASHBOARD_PASSWORD').trim(),
       autoSync: config.autoSync.get() !== false,
       syncIntervalMinutes: Math.max(1, Number(config.syncIntervalMinutes.get()) || 5),
       dropDeprecated: config.dropDeprecated.get() !== false,
@@ -74,17 +172,17 @@ export function apply(ctx, config) {
     return providers[providerKey]
   }
 
-  async function resolveApiKey(apiKeyEnv) {
-    if (!apiKeyEnv) return undefined
-    const ref = credentialRef(apiKeyEnv)
+  async function resolveSecret(envName) {
+    if (!envName) return undefined
+    const ref = credentialRef(envName)
     const credentials = ctx.get('credentials')
     if (credentials) {
       const hit = await credentials.resolve(ref)
       if (hit?.value) return hit.value
     }
-    const envHit = launchEnvironmentOf(ctx).get(apiKeyEnv)?.value
+    const envHit = launchEnvironmentOf(ctx).get(envName)?.value
     if (envHit) return envHit
-    return process.env[apiKeyEnv] || undefined
+    return process.env[envName] || undefined
   }
 
   async function writeSelfStatus(patch) {
@@ -95,6 +193,118 @@ export function apply(ctx, config) {
       await editor.edit(selfEntry, current => ({ ...current, ...patch }))
     } catch (err) {
       ctx.logger.warn(`nine-router: failed to save sync status: ${err?.message || err}`)
+    }
+  }
+
+  async function loginDashboard(rootUrl, apiKey, password) {
+    const headers = { 'Content-Type': 'application/json' }
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+    const res = await fetch(`${rootUrl}/api/auth/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password }),
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!res.ok) {
+      throw new Error(`Dashboard login failed (HTTP ${res.status})`)
+    }
+    const setCookies = typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : [res.headers.get('set-cookie')].filter(Boolean)
+    const cookiePairs = setCookies
+      .map(c => String(c).split(';')[0].trim())
+      .filter(Boolean)
+    if (cookiePairs.length === 0) {
+      throw new Error('Dashboard login succeeded but returned no session cookie')
+    }
+    cachedDashboardCookie = cookiePairs.join('; ')
+    return cachedDashboardCookie
+  }
+
+  async function dashboardFetchJson(rootUrl, path, apiKey, password) {
+    if (!cachedDashboardCookie) {
+      await loginDashboard(rootUrl, apiKey, password)
+    }
+    const doFetch = () => {
+      const headers = { Accept: 'application/json', Cookie: cachedDashboardCookie }
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+      return fetch(`${rootUrl}${path}`, { headers, signal: AbortSignal.timeout(10_000) })
+    }
+    let res = await doFetch()
+    if (res.status === 401) {
+      cachedDashboardCookie = ''
+      await loginDashboard(rootUrl, apiKey, password)
+      res = await doFetch()
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} on ${path}`)
+    }
+    return res.json()
+  }
+
+  async function fetchQuotaSnapshot(effectiveBaseUrl, apiKey, dashboardPassword) {
+    const rootUrl = rootUrlFromBase(effectiveBaseUrl)
+    if (!rootUrl || !dashboardPassword) return null
+
+    const [clientsPayload, statsPayload] = await Promise.all([
+      dashboardFetchJson(rootUrl, '/api/providers/client', apiKey, dashboardPassword).catch(() => null),
+      dashboardFetchJson(rootUrl, '/api/usage/stats?period=today', apiKey, dashboardPassword).catch(() => null),
+    ])
+
+    const byModel = {}
+    const statsModels = statsPayload?.byModel || statsPayload?.models || []
+    if (Array.isArray(statsModels)) {
+      for (const item of statsModels) {
+        if (!item?.model) continue
+        byModel[item.model] = {
+          requests: Number(item.requests) || 0,
+          tokens: Number(item.tokens) || 0,
+          cost: Number(item.cost) || 0,
+        }
+      }
+    } else if (statsModels && typeof statsModels === 'object') {
+      for (const [mId, item] of Object.entries(statsModels)) {
+        if (!item || typeof item !== 'object') continue
+        byModel[mId] = {
+          requests: Number(item.requests) || 0,
+          tokens: Number(item.tokens) || 0,
+          cost: Number(item.cost) || 0,
+        }
+      }
+    }
+
+    const connections = Array.isArray(clientsPayload?.connections)
+      ? clientsPayload.connections
+      : Array.isArray(clientsPayload) ? clientsPayload : []
+
+    const activeConns = connections.filter(c => c?.id && c.isActive !== false && !c.disabled).slice(0, 20)
+    const providers = {}
+
+    await Promise.all(activeConns.map(async (conn) => {
+      try {
+        const usage = await dashboardFetchJson(rootUrl, `/api/usage/${encodeURIComponent(conn.id)}`, apiKey, dashboardPassword)
+        const parsed = extractQuotaFromUsagePayload(usage)
+        if (!parsed) return
+        const provId = String(conn.provider || '').toLowerCase()
+        const prefix = PROVIDER_TO_PREFIX[provId] || provId
+        const prev = providers[prefix]
+        if (!prev || (parsed.remainingPct !== null && (prev.remainingPct === null || parsed.remainingPct > prev.remainingPct))) {
+          providers[prefix] = {
+            provider: provId,
+            remainingPct: parsed.remainingPct,
+            resetAt: parsed.resetAt,
+            models: { ...(prev?.models || {}), ...(parsed.models || {}) },
+          }
+        }
+      } catch (_) {
+        // ignore single connection quota errors
+      }
+    }))
+
+    return {
+      updatedAt: formatTimeStamp(),
+      providers,
+      byModel,
     }
   }
 
@@ -118,7 +328,7 @@ export function apply(ctx, config) {
         return { ok: false, error: msg }
       }
 
-      const apiKey = await resolveApiKey(effectiveApiKeyEnv)
+      const apiKey = await resolveSecret(effectiveApiKeyEnv)
       const headers = { Accept: 'application/json' }
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`
 
@@ -175,20 +385,42 @@ export function apply(ctx, config) {
         })
       }
 
-      const addedNames = diff.added.map(m => m.name)
-      const summary = diff.added.length > 0 || diff.removed.length > 0
-        ? `Synced ${models.length} models (+${diff.added.length} added, -${diff.removed.length} removed, ${stats.droppedCount} filtered)`
-        : `Synced ${models.length} models (up to date, ${stats.droppedCount} deprecated filtered)`
+      // Optionally fetch quotas if dashboard password is configured
+      let quotaJson = config.quotaCache.get()
+      let quotaUpdated = false
+      let quotaErrorNote = ''
+      const dashPw = await resolveSecret(cfg.dashboardPasswordEnv)
+      if (dashPw) {
+        try {
+          const snap = await fetchQuotaSnapshot(effectiveBaseUrl, apiKey, dashPw)
+          if (snap) {
+            const nextJson = JSON.stringify(snap)
+            const prevComparable = quotaJson ? JSON.stringify({ ...JSON.parse(quotaJson), updatedAt: '' }) : ''
+            const nextComparable = JSON.stringify({ ...snap, updatedAt: '' })
+            if (prevComparable !== nextComparable || opts.recordStatus) {
+              quotaJson = nextJson
+              quotaUpdated = true
+            }
+          }
+        } catch (qErr) {
+          quotaErrorNote = ` (quota: ${qErr?.message || qErr})`
+          ctx.logger.warn(`nine-router quota fetch failed: ${qErr?.message || qErr}`)
+        }
+      }
 
-      if (opts.recordStatus || diff.changed || connectionChanged || config.lastSyncError.get()) {
+      const addedNames = diff.added.map(m => m.name)
+      const summary = (diff.added.length > 0 || diff.removed.length > 0
+        ? `Synced ${models.length} models (+${diff.added.length} added, -${diff.removed.length} removed, ${stats.droppedCount} filtered)`
+        : `Synced ${models.length} models (up to date, ${stats.droppedCount} deprecated filtered)`) + quotaErrorNote
+
+      if (opts.recordStatus || diff.changed || connectionChanged || quotaUpdated || config.lastSyncError.get()) {
         const statusPatch = {
           lastSyncAt: formatTimeStamp(),
           lastSyncSummary: summary,
           lastSyncError: '',
         }
-        if (!cfg.baseURL && effectiveBaseUrl) {
-          statusPatch.baseURL = effectiveBaseUrl
-        }
+        if (quotaUpdated) statusPatch.quotaCache = quotaJson
+        if (!cfg.baseURL && effectiveBaseUrl) statusPatch.baseURL = effectiveBaseUrl
         await writeSelfStatus(statusPatch)
       }
 
@@ -232,7 +464,6 @@ export function apply(ctx, config) {
     }, ms)
   }
 
-  // Initial timer + background check shortly after boot
   ctx.effect(() => {
     resetTimer()
     const bootTimer = setTimeout(() => {
@@ -252,7 +483,6 @@ export function apply(ctx, config) {
     }
   })
 
-  // React to Settings UI edits and manual sync triggers
   ctx.on('loader/volatile-update', () => {
     const nonce = config.syncNonce.get()
     const interval = config.syncIntervalMinutes.get()
@@ -269,22 +499,22 @@ export function apply(ctx, config) {
     }
   })
 
-  // Agent tool for configuring, checking status, and triggering sync
   ctx.tools.register(defineTool({
     name: 'nine_router',
-    description: 'Configure 9router connection, inspect sync status, or immediately sync models from the 9router endpoint into llm-pi-ai with human-readable names, provider tags, and grouped reasoning efforts.',
+    description: 'Configure 9router connection, inspect sync status and quotas, or immediately sync models from the 9router endpoint into llm-pi-ai.',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['status', 'sync', 'configure'],
-        description: 'Operation: status returns current config and sync summary; sync fetches /models now; configure updates connection fields and syncs.',
+        description: 'Operation: status returns config, sync summary and quotas; sync fetches /models and quotas now; configure updates settings and syncs.',
       },
       base_url: { type: 'string', description: '9router OpenAI-compatible base URL (e.g. https://host/r9-.../v1). Used with configure.' },
       display_name: { type: 'string', description: 'Provider display name in DSH (default 9router). Used with configure.' },
       provider_key: { type: 'string', description: 'Route key under llm-pi-ai providers (default vps). Used with configure.' },
       api_key_env: { type: 'string', description: 'Credential reference name (default VPS_API_KEY). Used with configure.' },
       api_key: { type: 'string', description: 'Optional API key secret to store in DSH credentials under api_key_env.' },
+      dashboard_password: { type: 'string', description: 'Optional 9router dashboard password to store in DSH credentials for quota polling.' },
       auto_sync: { type: 'boolean', description: 'Enable 5-minute automatic model polling.' },
       sync_interval_minutes: { type: 'number', description: 'Polling interval in minutes (minimum 1, default 5).' },
     },
@@ -342,11 +572,16 @@ export function apply(ctx, config) {
         if (args.auto_sync !== undefined) patch.autoSync = Boolean(args.auto_sync)
         if (args.sync_interval_minutes !== undefined) patch.syncIntervalMinutes = Math.max(1, Number(args.sync_interval_minutes) || 5)
 
+        const credentials = ctx.get('credentials')
         if (args.api_key) {
           const targetEnv = patch.apiKeyEnv || config.apiKeyEnv.get() || 'VPS_API_KEY'
-          const credentials = ctx.get('credentials')
           if (!credentials) throw new Error('Credentials service is unavailable')
           await credentials.set(credentialRef(targetEnv), args.api_key)
+        }
+        if (args.dashboard_password) {
+          const pwEnv = config.dashboardPasswordEnv.get() || 'NINEROUTER_DASHBOARD_PASSWORD'
+          if (!credentials) throw new Error('Credentials service is unavailable')
+          await credentials.set(credentialRef(pwEnv), args.dashboard_password)
         }
         if (Object.keys(patch).length > 0) {
           await writeSelfStatus(patch)
@@ -358,11 +593,10 @@ export function apply(ctx, config) {
     },
   }))
 
-  // Optional slash command /9router
   ctx.inject(['commands'], (child) => {
     child.commands.register({
       name: '9router',
-      description: 'Sync 9router models now or show connection status',
+      description: 'Sync 9router models and quotas now',
       handler: async () => {
         const res = await syncNow({ forceWrite: true, recordStatus: true })
         return {
