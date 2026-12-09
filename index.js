@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { buildNineRouterCatalog, diffModelLists } from './model-catalog.js'
+import { buildNineRouterCatalog, diffModelLists, stripEffortSuffix } from './model-catalog.js'
 
 const dshAnchor = process.env.DSH_INSTALL_DIR
   ? join(process.env.DSH_INSTALL_DIR, '..', 'dsh-tool-fs', 'package.json')
@@ -111,6 +111,9 @@ function extractQuotaFromUsagePayload(data) {
         : []
     for (const [mKey, val] of entries) {
       if (!val || typeof val !== 'object') continue
+      // Skip empty credit balances (e.g. Balance (USD) with total: 0 when Balance (CNY) is used)
+      if (val.isCreditBalance && (val.total === 0 || val.limit === 0)) continue
+
       let pct = val.remainingPercentage ?? val.remainingPercent ?? val.percentRemaining
       if (typeof pct !== 'number' && typeof val.usedPercentage === 'number') pct = 100 - val.usedPercentage
       if (typeof pct !== 'number' && typeof val.percentage === 'number') pct = 100 - val.percentage
@@ -122,14 +125,20 @@ function extractQuotaFromUsagePayload(data) {
         pctValues.push(rounded)
         const resetAt = val.resetAt || val.resetTime || val.resetsAt || null
         if (resetAt && (!earliestReset || resetAt < earliestReset)) earliestReset = resetAt
-        models[mKey] = { remainingPct: rounded, resetAt }
+
+        const { baseId } = stripEffortSuffix(mKey)
+        const prevM = models[baseId]
+        // Keep best available remainingPct across effort variants/accounts
+        if (!prevM || rounded > prevM.remainingPct) {
+          models[baseId] = { remainingPct: rounded, resetAt }
+        }
       }
     }
   }
 
   if (pctValues.length > 0) {
-    const minPct = Math.min(...pctValues)
-    return { remainingPct: minPct, resetAt: earliestReset, models }
+    const bestPct = Math.max(...pctValues)
+    return { remainingPct: bestPct, resetAt: earliestReset, models }
   }
   return null
 }
@@ -242,6 +251,27 @@ export function apply(ctx, config) {
     return res.json()
   }
 
+const STATS_PROVIDER_TO_PREFIX = {
+  antigravity: 'ag',
+  deepseek: 'ds',
+  'cloudflare-ai': 'cf',
+  cloudflare: 'cf',
+  'xiaomi-mimo': 'mmf',
+  opencode: 'oc',
+  'opencode-zen': 'oc',
+  'opencode-go': 'oc',
+}
+
+function normalizeStatsModelKey(rawKey) {
+  const m = /^(.*?)\s*\(([^)]+)\)\s*$/u.exec(String(rawKey || '').trim())
+  if (!m) return stripEffortSuffix(String(rawKey || '').trim()).baseId
+  const rawModel = m[1].trim()
+  const prov = m[2].trim().toLowerCase()
+  const prefix = STATS_PROVIDER_TO_PREFIX[prov] || prov
+  const { baseId } = stripEffortSuffix(rawModel)
+  return baseId.startsWith(`${prefix}/`) ? baseId : `${prefix}/${baseId}`
+}
+
   async function fetchQuotaSnapshot(effectiveBaseUrl, apiKey, dashboardPassword) {
     const rootUrl = rootUrlFromBase(effectiveBaseUrl)
     if (!rootUrl || !dashboardPassword) return null
@@ -256,19 +286,25 @@ export function apply(ctx, config) {
     if (Array.isArray(statsModels)) {
       for (const item of statsModels) {
         if (!item?.model) continue
-        byModel[item.model] = {
-          requests: Number(item.requests) || 0,
-          tokens: Number(item.tokens) || 0,
-          cost: Number(item.cost) || 0,
+        const key = normalizeStatsModelKey(item.model)
+        const prev = byModel[key] || { requests: 0, tokens: 0, cost: 0 }
+        const tok = Number(item.tokens) || ((Number(item.promptTokens) || 0) + (Number(item.completionTokens) || 0))
+        byModel[key] = {
+          requests: prev.requests + (Number(item.requests) || 0),
+          tokens: prev.tokens + tok,
+          cost: prev.cost + (Number(item.cost) || 0),
         }
       }
     } else if (statsModels && typeof statsModels === 'object') {
       for (const [mId, item] of Object.entries(statsModels)) {
         if (!item || typeof item !== 'object') continue
-        byModel[mId] = {
-          requests: Number(item.requests) || 0,
-          tokens: Number(item.tokens) || 0,
-          cost: Number(item.cost) || 0,
+        const key = normalizeStatsModelKey(mId)
+        const prev = byModel[key] || { requests: 0, tokens: 0, cost: 0 }
+        const tok = Number(item.tokens) || ((Number(item.promptTokens) || 0) + (Number(item.completionTokens) || 0))
+        byModel[key] = {
+          requests: prev.requests + (Number(item.requests) || 0),
+          tokens: prev.tokens + tok,
+          cost: prev.cost + (Number(item.cost) || 0),
         }
       }
     }
@@ -287,14 +323,22 @@ export function apply(ctx, config) {
         if (!parsed) return
         const provId = String(conn.provider || '').toLowerCase()
         const prefix = PROVIDER_TO_PREFIX[provId] || provId
-        const prev = providers[prefix]
-        if (!prev || (parsed.remainingPct !== null && (prev.remainingPct === null || parsed.remainingPct > prev.remainingPct))) {
-          providers[prefix] = {
-            provider: provId,
-            remainingPct: parsed.remainingPct,
-            resetAt: parsed.resetAt,
-            models: { ...(prev?.models || {}), ...(parsed.models || {}) },
+        const prev = providers[prefix] || { provider: provId, remainingPct: null, resetAt: null, models: {} }
+        const mergedModels = { ...prev.models }
+        for (const [mKey, mVal] of Object.entries(parsed.models || {})) {
+          const cur = mergedModels[mKey]
+          if (!cur || mVal.remainingPct > cur.remainingPct) {
+            mergedModels[mKey] = mVal
           }
+        }
+        const bestPct = parsed.remainingPct !== null && (prev.remainingPct === null || parsed.remainingPct > prev.remainingPct)
+          ? parsed.remainingPct
+          : prev.remainingPct
+        providers[prefix] = {
+          provider: provId,
+          remainingPct: bestPct,
+          resetAt: parsed.resetAt || prev.resetAt,
+          models: mergedModels,
         }
       } catch (_) {
         // ignore single connection quota errors
@@ -385,7 +429,6 @@ export function apply(ctx, config) {
         })
       }
 
-      // Optionally fetch quotas if dashboard password is configured
       let quotaJson = config.quotaCache.get()
       let quotaUpdated = false
       let quotaErrorNote = ''
@@ -464,26 +507,7 @@ export function apply(ctx, config) {
     }, ms)
   }
 
-  ctx.effect(() => {
-    resetTimer()
-    const bootTimer = setTimeout(() => {
-      const cfg = readCfg()
-      const existing = getLlmProviderSnapshot(cfg.providerKey)
-      if (cfg.autoSync && (cfg.baseURL || existing?.baseURL)) {
-        void syncNow({ recordStatus: false })
-      }
-    }, 10_000)
-
-    return () => {
-      clearTimeout(bootTimer)
-      if (timer) {
-        clearInterval(timer)
-        timer = null
-      }
-    }
-  })
-
-  ctx.on('loader/volatile-update', () => {
+  function checkVolatileChanges() {
     const nonce = config.syncNonce.get()
     const interval = config.syncIntervalMinutes.get()
     const auto = config.autoSync.get()
@@ -497,7 +521,31 @@ export function apply(ctx, config) {
       lastHandledNonce = nonce
       void syncNow({ forceWrite: true, recordStatus: true })
     }
+  }
+
+  ctx.effect(() => {
+    resetTimer()
+    const bootTimer = setTimeout(() => {
+      const cfg = readCfg()
+      const existing = getLlmProviderSnapshot(cfg.providerKey)
+      if (cfg.autoSync && (cfg.baseURL || existing?.baseURL)) {
+        void syncNow({ recordStatus: true })
+      }
+    }, 3_000)
+
+    const nonceWatch = setInterval(checkVolatileChanges, 1_500)
+
+    return () => {
+      clearTimeout(bootTimer)
+      clearInterval(nonceWatch)
+      if (timer) {
+        clearInterval(timer)
+        timer = null
+      }
+    }
   })
+
+  ctx.on('loader/volatile-update', checkVolatileChanges)
 
   ctx.tools.register(defineTool({
     name: 'nine_router',
@@ -524,6 +572,8 @@ export function apply(ctx, config) {
         additionalProperties: false,
         properties: {
           ok: { type: 'boolean' },
+          skipped: { type: 'boolean' },
+          reason: { type: 'string' },
           providerKey: { type: 'string' },
           displayName: { type: 'string' },
           baseURL: { type: 'string' },
@@ -542,7 +592,7 @@ export function apply(ctx, config) {
           lastSyncError: { type: 'string' },
         },
       },
-      render: (_args, value) => JSON.stringify(value, null, 2),
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     async execute(args) {
       if (args.action === 'status') {
