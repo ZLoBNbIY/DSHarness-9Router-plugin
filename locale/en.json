@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "9router connector",
+    "description": "Interactive setup and 5-minute model auto-sync for 9router: groups reasoning effort variants, filters deprecated models, and formats human-readable names with provider labels.",
+    "detail": "docs/DETAIL.md"
+  }
+}
